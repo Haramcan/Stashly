@@ -972,7 +972,7 @@
     { id: 'security', t: 'App-Sperre', c: '#3F4B55', ic: SI('<rect x="5" y="11" width="14" height="10" rx="2.2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
       sum: function () { return W.Lock.enabled() ? 'An' + (prefs.lockCred ? ' · mit Face ID' : '') : 'Aus'; } },
     { id: 'general', t: 'Allgemein', c: '#6B6B63', ic: SI('<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.8h.01"/>'),
-      sum: function () { return (recogOn() ? 'Bilderkennung an' : 'Bilderkennung aus') + ' · Speicher'; } }
+      sum: function () { return 'Offline · ' + (recogOn() ? 'Bilderkennung an' : 'Bilderkennung aus') + ' · Speicher'; } }
   ];
   var SET_GROUPS = [['Darstellung', ['menu', 'look', 'home']], ['Hinweise & Bedienung', ['remind', 'sound', 'use']], ['Gerät', ['security', 'general']]];
   function setDef(id) { for (var i = 0; i < SETS.length; i++) if (SETS[i].id === id) return SETS[i]; return null; }
@@ -1045,7 +1045,9 @@
         'Die Sperre hält andere vom Durchblättern ab. Die Daten auf dem Gerät werden dadurch nicht verschlüsselt. Für Dinge, die wirklich niemand sehen soll, gibt es den Tresor im Archiv.');
     },
     general: function () {
-      return sgroup('Allgemein',
+      setTimeout(fillOfflineRow, 0);
+      return sgroup('Ohne Internet', '<div class="set-row"><span class="st"><b>Offline nutzbar</b><small id="offlineState">Wird geprüft …</small></span><span class="ostate" id="offlineDot" aria-hidden="true"></span></div>') +
+        sgroup('Allgemein',
         ssw('recog', 'Bilderkennung', 'Schlägt beim Fotografieren einen Namen vor. Läuft komplett auf dem Gerät, ohne Internet.', recogOn()) +
         '<button class="set-row" type="button" data-act="storage"><span class="st"><b>Speicher</b><small>' + (DB.persistent ? 'Alle Daten liegen nur auf diesem Gerät. Tippen für Details.' : 'Speichern ist in diesem Browser nicht möglich.') + '</small></span>' + ICON.chev + '</button>');
     }
@@ -1066,6 +1068,18 @@
         '<span class="thm-d"><i></i><i></i><i></i><i></i><i></i></span><i class="thm-o"></i>' + (cur ? '<span class="thm-ok">' + ICON.check + '</span>' : '') + '</span>' +
         '<span class="thm-n"><b>' + esc(t.n) + '</b><small>' + esc(t.d) + '</small></span></button>';
     }).join('');
+  }
+  function fillOfflineRow() {
+    var el = $('#offlineState'), dot = $('#offlineDot'); if (!el) return;
+    if (!('serviceWorker' in navigator)) { el.textContent = 'Dieser Browser kann die App nicht offline speichern.'; dot.className = 'ostate bad'; return; }
+    if (/[?&]nosw\b/.test(location.search)) { el.textContent = 'Im Testmodus ausgeschaltet.'; return; }
+    swStatus().then(function (st) {
+      if (!$('#offlineState')) return;
+      if (!st || !st.core) { el.textContent = 'Wird gerade eingerichtet. Lass die App kurz mit Internet geöffnet.'; dot.className = 'ostate wait'; return; }
+      var rec = !recogOn() ? '' : st.extra >= st.extraTotal ? ' Bilderkennung auch offline bereit.' : ' Bilderkennung lädt noch (' + st.extra + ' von ' + st.extraTotal + ').';
+      el.textContent = 'Bereit. Die App startet auch ohne Internet.' + rec;
+      dot.className = 'ostate ok';
+    });
   }
   VIEWS.settings = function () {
     var page = S.arg && SET_PAGES[S.arg];
@@ -3080,9 +3094,41 @@
     var rooms = DEFAULT_ROOMS.map(function (n, i) { return { id: U.uid('r'), name: n, color: U.PALETTE[i % U.PALETTE.length], order: i, createdAt: now, updatedAt: now }; });
     return DB.put('rooms', rooms).then(function () { return DB.setMeta('seeded', true); });
   }
+  // Offline-Stand beim Service Worker erfragen: { core, extra, extraTotal } oder null
+  function swStatus() {
+    if (!('serviceWorker' in navigator)) return Promise.resolve(null);
+    return navigator.serviceWorker.getRegistration().then(function (reg) {
+      var sw = reg && (reg.active || reg.waiting);
+      if (!sw) return null;
+      return new Promise(function (res) {
+        var ch = new MessageChannel(), t = setTimeout(function () { res(null); }, 3000);
+        ch.port1.onmessage = function (e) { clearTimeout(t); res(e.data || null); };
+        sw.postMessage('STATUS', [ch.port2]);
+      });
+    }).catch(function () { return null; });
+  }
+  // Sobald das Grundgerüst gespeichert ist: einmal Bescheid geben und die Bilderkennung nachladen lassen
+  function offlineReady(reg) {
+    var sw = reg.active; if (!sw) return;
+    if (recogOn()) sw.postMessage('CACHE_EXTRA');
+    swStatus().then(function (st) {
+      if (!st || !st.core) return;
+      if (!lsGet('wiw-offline-ok')) { lsSet('wiw-offline-ok', 1); afterSplash(function () { U.toast('Stashly ist jetzt auch ohne Internet startklar.', { ms: 4500 }); }); }
+      if (S.route === 'settings' && S.arg === 'general') render();
+    });
+  }
+  // Erst nach der Startanimation zeigen, sonst liegt die Meldung darunter
+  function afterSplash(fn) { if (!document.getElementById('startsplash')) fn(); else setTimeout(function () { afterSplash(fn); }, 300); }
   function registerSW() {
     if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
     if (/[?&]nosw\b/.test(location.search)) return; // nur zum Testen während der Entwicklung
+    // Beim allerersten Einrichten nicht neu laden, nur wenn eine neue Version eine alte ablöst
+    var hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.ready.then(offlineReady);
+    // Installierte App: Speicher dauerhaft anfordern, damit Android und iOS ihn nicht freigeben
+    if (U.isStandalone() && navigator.storage && navigator.storage.persisted) {
+      navigator.storage.persisted().then(function (p) { if (!p && navigator.storage.persist) return navigator.storage.persist(); }).catch(function () { /* egal */ });
+    }
     navigator.serviceWorker.register('sw.js').then(function (reg) {
       reg.addEventListener('updatefound', function () {
         var nw = reg.installing;
@@ -3095,7 +3141,7 @@
       });
     }).catch(function (e) { console.warn('Service Worker nicht registriert', e); });
     var reloaded = false;
-    navigator.serviceWorker.addEventListener('controllerchange', function () { if (reloaded) return; reloaded = true; location.reload(); });
+    navigator.serviceWorker.addEventListener('controllerchange', function () { if (reloaded || !hadController) return; reloaded = true; location.reload(); });
   }
 
   DB.on(reindex);
